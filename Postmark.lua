@@ -133,12 +133,23 @@ local function timeText(sec)
   return format("%ds", sec)
 end
 
+-- Colossus Bar shows Postmark in its bar; hide the minimap ghost while that module is on
+local function colossusShowsPostmark()
+  local cb = _G.ColossusBar
+  if not cb then return false end
+  local b = cb.buttons and cb.buttons["Colossus: Postmark"]
+  if b then return b:IsShown() end
+  local cfg = ColossusBarDB and ColossusBarDB.plugins and ColossusBarDB.plugins["Colossus: Postmark"]
+  if cfg then return cfg.show and true or false end
+  return false
+end
+
 local function refresh()
   if not db then return end
   prune()
   local left = nextArrival()
   label:SetText(left and timeText(left) or "")
-  if #db.pending > 0 then
+  if #db.pending > 0 and not colossusShowsPostmark() then
     anchorIcon()
     btn:Show()
   else
@@ -208,8 +219,11 @@ local function scanOwner()
         if name then
           local qty = a.quantity or 1
           if a.status == 1 then
-            local price = (a.bidAmount and a.bidAmount > 0 and a.bidAmount) or (a.buyoutAmount and a.buyoutAmount * qty) or 0
-            recordSnapshot(name, price, true)
+            -- on a sold auction the game already gives the TOTAL for that sale
+            -- (Auctionator's "Incoming Amount"); don't multiply by quantity
+            local price = (a.buyoutAmount and a.buyoutAmount > 0 and a.buyoutAmount)
+              or (a.bidAmount and a.bidAmount > 0 and a.bidAmount) or 0
+            if PostmarkApplySold then PostmarkApplySold(name, a.auctionID, price, qty) end
           else
             local price = (a.buyoutAmount and a.buyoutAmount > 0 and a.buyoutAmount * qty) or a.bidAmount or 0
             recordSnapshot(name, price, false)
@@ -274,7 +288,6 @@ if AH and AH.PostCommodity then
     pcall(function()
       local name = C_Item.GetItemName(loc)
       if name and unitPrice and unitPrice > 0 then
-        db.prices[name] = unitPrice * (quantity or 1)
         db.unitPrices = db.unitPrices or {}
         db.unitPrices[name] = unitPrice
       end
@@ -295,30 +308,122 @@ if StartAuction then
 end
 
 local lastSold, lastSoldAt = nil, 0
-local function onSold(item)
-  if not item or item == "" then return end
-  -- the same sale can arrive both as a notification and a chat line
-  if item == lastSold and GetTime() - lastSoldAt < 5 then return end
-  lastSold, lastSoldAt = item, GetTime()
-  local snap = ownerSnapshot[item]
-  if not (snap and snap.price and snap.price > 0) then
-    snap = db.prices[item] and { price = db.prices[item], exact = false } or nil
+-- split "Wool Cloth x4" / "Wool Cloth (4)" into name and quantity
+local function splitQty(text)
+  local name, q = text:match("^(.-)%s*[xX](%d+)$")
+  if not name then name, q = text:match("^(.-)%s*%((%d+)%)$") end
+  if name and name ~= "" then return name, tonumber(q) end
+  return text, nil
+end
+
+local recent = {} -- { item, source, t } to pair a notification with its chat line
+local function onSold(rawItem, source)
+  if not rawItem or rawItem == "" then return end
+  local item, qty = splitQty(rawItem)
+  -- the same sale arrives once as a notification and once as a chat line:
+  -- skip only when the OTHER source reported this item a moment ago
+  local t = GetTime()
+  for i = #recent, 1, -1 do
+    local r = recent[i]
+    if t - r.t > 3 then table.remove(recent, i)
+    elseif r.item == item and r.source ~= source then
+      table.remove(recent, i)
+      return
+    end
   end
-  local deposit = postedDeposits[item] or db.deposits[item]
-  local price = snap and snap.price or 0
+  table.insert(recent, { item = item, source = source, t = t })
+
+  local unit = db.unitPrices and db.unitPrices[item]
+  local price, exact
+  if unit then
+    -- stackable goods: price per item x how many sold in THIS sale
+    price = unit * (qty or 1)
+    exact = false
+  else
+    local snap = ownerSnapshot[item]
+    if not (snap and snap.price and snap.price > 0) then
+      snap = db.prices[item] and { price = db.prices[item], exact = false } or nil
+    end
+    price = snap and snap.price or 0
+    exact = (snap and snap.exact) or false
+  end
+  local deposit = not unit and (postedDeposits[item] or db.deposits[item]) or nil
   local amount = price - floor(price * CUT) + (deposit or 0)
+  exact = exact and deposit ~= nil
   local now = time()
-  local exact = (snap and snap.exact and deposit ~= nil) or false
-  table.insert(db.pending, {
-    item = item, amount = amount, deposit = deposit,
-    exact = exact, soldAt = now, arrives = now + DELAY,
-  })
-  table.insert(db.history, 1, {
-    item = item, amount = amount, exact = exact, soldAt = now, arrives = now + DELAY,
-  })
+  local h = { item = item, qty = qty, amount = amount, exact = exact, soldAt = now, arrives = now + DELAY }
+  table.insert(db.pending, { item = item, qty = qty, amount = amount, deposit = deposit,
+    exact = exact, soldAt = now, arrives = now + DELAY })
+  table.insert(db.history, 1, h)
   while #db.history > 100 do table.remove(db.history) end
   if PostmarkHistoryFrame and PostmarkHistoryFrame:IsShown() then PostmarkHistoryFrame:Refresh() end
+  -- AH open: ask for the sold list right away to get the exact amount
+  if AH and AH.QueryOwnedAuctions and AuctionHouseFrame and AuctionHouseFrame:IsShown() then
+    C_Timer.After(1, function() pcall(AH.QueryOwnedAuctions, {}) end)
+  end
   refresh()
+end
+
+-- AH sold list (what Auctionator shows as "Incoming Amount"): fix each pending
+-- sale with the real amount, one sold auction per pending sale
+local function applySoldAuction(name, auctionID, gross, qty)
+  db.seenSold = db.seenSold or {}
+  if not auctionID or db.seenSold[auctionID] then return end
+  local now = time()
+  local function fix(list)
+    -- first a sale with the same quantity, then one whose quantity is unknown
+    for pass = 1, 2 do
+      for _, p in ipairs(list) do
+        if p.item == name and not p.auctionID and p.arrives > now
+          and ((pass == 1 and qty and p.qty == qty) or (pass == 2 and not p.qty)) then
+          return p
+        end
+      end
+    end
+  end
+  local p = fix(db.pending)
+  if not p then return end
+  db.seenSold[auctionID] = now
+  local amount = gross - floor(gross * CUT)
+  p.amount, p.exact, p.auctionID, p.qty = amount, true, auctionID, qty or p.qty
+  for _, h in ipairs(db.history) do
+    if h.item == name and h.soldAt == p.soldAt and not h.auctionID then
+      h.amount, h.exact, h.auctionID, h.qty = amount, true, auctionID, qty or h.qty
+      break
+    end
+  end
+end
+
+PostmarkApplySold = applySoldAuction
+
+-- read the real money from "Auction successful" mail invoices
+local function readInvoices()
+  if not (GetInboxNumItems and GetInboxInvoiceInfo) then return end
+  db.seenInvoices = db.seenInvoices or {}
+  for i = 1, GetInboxNumItems() do
+    local ok, invType, itemName, _, bid, _, deposit, consignment = pcall(GetInboxInvoiceInfo, i)
+    if ok and invType == "seller" and itemName and bid then
+      local _, _, _, _, money, _, daysLeft = GetInboxHeaderInfo(i)
+      local key = itemName .. ":" .. tostring(bid) .. ":" .. tostring(daysLeft)
+      if not db.seenInvoices[key] then
+        local name, q = splitQty(itemName)
+        local net = (money and money > 0) and money or (bid + (deposit or 0) - (consignment or 0))
+        -- several sales of the same item: pick the arrived one whose amount is closest
+        local now, best, bestDiff = time(), nil, nil
+        for _, h in ipairs(db.history) do
+          if h.item == name and not h.mailed and h.arrives <= now + 120
+            and (not q or not h.qty or h.qty == q) then
+            local d = math.abs((h.amount or 0) - net)
+            if not best or d < bestDiff then best, bestDiff = h, d end
+          end
+        end
+        if best then
+          best.amount, best.exact, best.mailed = net, true, true
+          db.seenInvoices[key] = true
+        end
+      end
+    end
+  end
 end
 
 -- ---------- events ----------
@@ -337,6 +442,21 @@ f:SetScript("OnEvent", function(_, event, arg1, arg2)
     db.deposits = db.deposits or {}
     db.prices = db.prices or {}
     db.history = db.history or {}
+    db.unitPrices = db.unitPrices or {}
+    if (db.fix or 0) < 2 then
+      -- one-time cleanup of wrong amounts from older versions:
+      -- re-check sales still on their way against the AH sold list
+      local now = time()
+      for _, list in ipairs({ db.pending, db.history }) do
+        for _, e in ipairs(list) do
+          if e.arrives > now and not e.mailed then e.auctionID = nil; e.exact = false end
+        end
+      end
+      db.seenSold = {}
+      -- whole-stack prices saved for stackable goods were wrong; per-item prices are kept
+      for name in pairs(db.unitPrices) do db.prices[name] = nil end
+      db.fix = 2
+    end
     print("|cff88ccffPostmark|r loaded. Type /postmark or /pm (test: /postmark test).")
   elseif not db then return
   elseif event == "PLAYER_ENTERING_WORLD" then
@@ -347,12 +467,12 @@ f:SetScript("OnEvent", function(_, event, arg1, arg2)
       or arg1:match("[Aa]uction of%s+(.-)%s+has sold%.?$")
       or arg1:match("[Yy]our auction of%s+(.-)%s+sold%.?$"))
     if item then item = item:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h%[?(.-)%]?|h", "%1") end
-    if item then onSold(item) end
+    if item then onSold(item, "chat") end
   elseif event == "AUCTION_HOUSE_SHOW_FORMATTED_NOTIFICATION" or event == "AUCTION_HOUSE_SHOW_NOTIFICATION" then
     local soldEnum = Enum and Enum.AuctionHouseNotification and Enum.AuctionHouseNotification.AuctionSold
     if soldEnum and not Secret(arg1) and not Secret(arg2) and arg1 == soldEnum and arg2 then
-      local item = tostring(arg2):match("%[(.-)%]") or tostring(arg2)
-      onSold(item)
+      local item = tostring(arg2):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|H.-|h%[?(.-)%]?|h", "%1"):gsub("^%[(.-)%]", "%1")
+      onSold(item, "notify")
     end
   elseif event == "AUCTION_HOUSE_SHOW" then
     if AH and AH.QueryOwnedAuctions then pcall(AH.QueryOwnedAuctions, {})
@@ -362,6 +482,9 @@ f:SetScript("OnEvent", function(_, event, arg1, arg2)
     for name, s in pairs(ownerSnapshot) do
       if s.price and s.price > 0 then db.prices[name] = s.price end
     end
+  elseif event == "MAIL_INBOX_UPDATE" then
+    pcall(readInvoices)
+    refresh()
   else
     refresh()
   end
